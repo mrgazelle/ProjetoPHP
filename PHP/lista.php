@@ -1,5 +1,5 @@
 <?php
-// Student list page: só para o perfil USER.
+// Student list page: só para o perfil USER. Lê os estudantes da base de dados.
 session_start();
 // Se não houver sessão com o perfil 'user', volta à Login page
 if (!isset($_SESSION['role']) || $_SESSION['role'] !== 'user') {
@@ -7,36 +7,79 @@ if (!isset($_SESSION['role']) || $_SESSION['role'] !== 'user') {
     exit;
 }
 
-// Carrega os estudantes de exemplo ($estudantes, $plataformas, $niveis)
-require 'dados.php';
+// Ligação à base de dados ($pdo)
+require 'db.php';
 
-// Lê os filtros que vêm no endereço (GET). Se não vierem, ficam vazios.
+// 1) Ler os filtros e a página que vêm no endereço (GET). Se não vierem, ficam vazios.
 $filtroId         = trim($_GET['id'] ?? '');
-$filtroPlataforma = $_GET['platform'] ?? '';
-$filtroHoras      = $_GET['hours'] ?? '';
-$filtroNivel      = $_GET['level'] ?? '';
-
-// Percorre os estudantes e guarda só os que passam em todos os filtros
-$resultado = [];
-foreach ($estudantes as $estudante) {
-    // ID: o ID do estudante tem de conter o texto escrito (sem ligar a maiúsculas)
-    if ($filtroId !== '' && stripos($estudante['id_student'], $filtroId) === false) {
-        continue; // salta para o próximo estudante
-    }
-    // Plataforma: tem de ser igual à escolhida
-    if ($filtroPlataforma !== '' && $estudante['primary_platform'] !== $filtroPlataforma) {
-        continue;
-    }
-    // Horas: uso diário tem de ser pelo menos o valor escrito
-    if ($filtroHoras !== '' && $estudante['daily_usage_hours'] < (float) $filtroHoras) {
-        continue;
-    }
-    // Nível: tem de ser igual ao escolhido
-    if ($filtroNivel !== '' && $estudante['academic_level'] !== $filtroNivel) {
-        continue;
-    }
-    $resultado[] = $estudante;
+$filtroPlataforma = $_GET['platform'] ?? '';   // id da plataforma (ex. '5' = TikTok)
+$filtroHoras      = trim($_GET['hours'] ?? '');
+$filtroNivel      = $_GET['level'] ?? '';      // id do nível (ex. '1' = High School)
+$pagina           = (int) ($_GET['page'] ?? 1);
+if ($pagina < 1) {
+    $pagina = 1;
 }
+$porPagina = 25;
+
+// 2) Opções das caixas de escolha, lidas das tabelas auxiliares (sem dados do utilizador: query simples)
+$plataformas = $pdo->query('select id_primary_platform, name_primary_platform from primary_platform order by name_primary_platform')->fetchAll(PDO::FETCH_ASSOC);
+$niveis      = $pdo->query('select id_academic_level, name_academic_level from academic_level order by id_academic_level')->fetchAll(PDO::FETCH_ASSOC);
+
+// 3) Montar o where: um "and ... :nome" por cada filtro preenchido.
+//    Os valores NUNCA vão dentro do texto do SQL: vão para $valores e substituem os :nome (prepared statement).
+$where   = ' where 1=1';   // 1=1 é sempre verdade: assim todos os filtros podem começar por and
+$valores = [];
+
+if ($filtroId !== '') {
+    $where .= ' and s.id_student like :id';
+    $valores[':id'] = '%' . $filtroId . '%';        // % = qualquer texto antes/depois (ID "contém")
+}
+if ($filtroPlataforma !== '') {
+    $where .= ' and s.primary_platform_id = :platform';
+    $valores[':platform'] = (int) $filtroPlataforma;
+}
+if ($filtroHoras !== '') {
+    $where .= ' and s.daily_usage_hours >= :hours';
+    $valores[':hours'] = (float) $filtroHoras;
+}
+if ($filtroNivel !== '') {
+    $where .= ' and s.academic_level_id = :level';
+    $valores[':level'] = (int) $filtroNivel;
+}
+
+// 4) Contar quantos estudantes passam nos filtros (para saber quantas páginas há)
+$stmt = $pdo->prepare('select count(*) from student s' . $where);
+$stmt->execute($valores);
+$total = (int) $stmt->fetchColumn();
+
+$totalPaginas = (int) ceil($total / $porPagina);
+if ($totalPaginas < 1) {
+    $totalPaginas = 1;
+}
+if ($pagina > $totalPaginas) {
+    $pagina = $totalPaginas;
+}
+$offset = ($pagina - 1) * $porPagina;   // quantos estudantes saltar (página 2 -> salta 25)
+
+// 5) Buscar só os estudantes desta página, com os nomes das tabelas auxiliares (JOIN)
+//    LIMIT e OFFSET são números inteiros calculados aqui (não vêm do utilizador), por isso podem ir no texto.
+$sql = 'select s.id_student, s.age, s.daily_usage_hours,
+               a.name_academic_level   as academic_level,
+               p.name_primary_platform as primary_platform
+        from student s
+        join academic_level   a on a.id_academic_level   = s.academic_level_id
+        join primary_platform p on p.id_primary_platform = s.primary_platform_id'
+     . $where
+     . ' order by s.id_student limit ' . $porPagina . ' offset ' . $offset;
+
+$stmt = $pdo->prepare($sql);
+$stmt->execute($valores);
+$resultado = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+// 6) Links das páginas: mantêm os filtros e mudam só o número da página
+$filtros = ['id' => $filtroId, 'platform' => $filtroPlataforma, 'hours' => $filtroHoras, 'level' => $filtroNivel];
+$linkAnterior = 'lista.php?' . http_build_query($filtros + ['page' => $pagina - 1]);
+$linkSeguinte = 'lista.php?' . http_build_query($filtros + ['page' => $pagina + 1]);
 ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -57,9 +100,9 @@ foreach ($estudantes as $estudante) {
         <select id="platform" name="platform">
             <option value="">All</option>
             <?php foreach ($plataformas as $p): ?>
-                <!-- "selected" mantém escolhida a opção que foi filtrada -->
-                <option value="<?= htmlspecialchars($p) ?>" <?php if ($p === $filtroPlataforma) echo 'selected'; ?>>
-                    <?= htmlspecialchars($p) ?>
+                <!-- value = id da tabela; "selected" mantém escolhida a opção filtrada -->
+                <option value="<?= $p['id_primary_platform'] ?>" <?php if ((string) $p['id_primary_platform'] === $filtroPlataforma) echo 'selected'; ?>>
+                    <?= htmlspecialchars($p['name_primary_platform']) ?>
                 </option>
             <?php endforeach; ?>
         </select>
@@ -71,8 +114,8 @@ foreach ($estudantes as $estudante) {
         <select id="level" name="level">
             <option value="">All</option>
             <?php foreach ($niveis as $n): ?>
-                <option value="<?= htmlspecialchars($n) ?>" <?php if ($n === $filtroNivel) echo 'selected'; ?>>
-                    <?= htmlspecialchars($n) ?>
+                <option value="<?= $n['id_academic_level'] ?>" <?php if ((string) $n['id_academic_level'] === $filtroNivel) echo 'selected'; ?>>
+                    <?= htmlspecialchars($n['name_academic_level']) ?>
                 </option>
             <?php endforeach; ?>
         </select>
@@ -81,9 +124,11 @@ foreach ($estudantes as $estudante) {
     </form>
 
     <!-- Lista de estudantes -->
-    <?php if (count($resultado) === 0): ?>
+    <?php if ($total === 0): ?>
         <p class="erro">No students found.</p>
     <?php else: ?>
+        <p><?= $total ?> students found. Page <?= $pagina ?> of <?= $totalPaginas ?>.</p>
+
         <table>
             <tr>
                 <th>Student ID</th>
@@ -107,9 +152,19 @@ foreach ($estudantes as $estudante) {
                 </tr>
             <?php endforeach; ?>
         </table>
+
+        <!-- Paginação: só mostra Previous/Next se houver página antes/depois -->
+        <?php if ($pagina > 1): ?>
+            <a class="botao" href="<?= htmlspecialchars($linkAnterior) ?>">Previous</a>
+        <?php endif; ?>
+        <?php if ($pagina < $totalPaginas): ?>
+            <a class="botao" href="<?= htmlspecialchars($linkSeguinte) ?>">Next</a>
+        <?php endif; ?>
     <?php endif; ?>
 
-    <!-- seta: Student list page -> intro-user -->
-    <a class="botao" href="intro-user.php">Back</a>
+    <p>
+        <!-- seta: Student list page -> intro-user -->
+        <a class="botao" href="intro-user.php">Back</a>
+    </p>
 </body>
 </html>
